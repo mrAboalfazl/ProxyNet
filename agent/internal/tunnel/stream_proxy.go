@@ -201,7 +201,13 @@ func (s *StreamServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Set("User-Agent", "ProxyNet-TunnelProxy/1.0")
 	}
 
-	resp, err := inst.Client.Do(outReq)
+	client := inst.Client
+	insecureHdr := strings.ToLower(strings.TrimSpace(r.Header.Get("X-ProxyNet-Insecure")))
+	if (insecureHdr == "1" || insecureHdr == "true") && inst.InsecureClient != nil {
+		client = inst.InsecureClient
+	}
+
+	resp, err := client.Do(outReq)
 	if err != nil {
 		writeEngineError(w, http.StatusBadGateway, fmt.Sprintf("tunnel %s dial/fetch failed: %v", tunnelID, err))
 		return

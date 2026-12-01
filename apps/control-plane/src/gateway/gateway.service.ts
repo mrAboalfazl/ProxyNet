@@ -2,6 +2,7 @@ import {
   Injectable,
   BadRequestException,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import * as https from 'https';
@@ -11,6 +12,8 @@ import {
   NodeSelectorService,
   SelectedNode,
 } from '../routing/node-selector.service';
+import { UpstreamsService } from '../upstreams/upstreams.service';
+import type { SelectedUpstreamCandidate } from '../upstreams/upstreams.types';
 
 const BLOCKED_HOSTS = [
   /^localhost$/i,
@@ -32,6 +35,7 @@ const MAX_REQUEST_TIMEOUT_MS = 60_000;
 
 export interface GatewayAttempt {
   nodeId?: number;
+  tunnelId?: number;
   country?: string;
   ok: boolean;
   ms: number;
@@ -46,6 +50,7 @@ export interface FetchResult {
   bytesIn: number;
   bytesOut: number;
   viaNodeId?: number;
+  viaTunnelId?: number;
   viaCountry?: string;
   attempts?: GatewayAttempt[];
   redirectsFollowed?: number;
@@ -66,6 +71,8 @@ export interface FetchParams {
   maxAttempts?: number;
   country?: string | null;
   allowLocalFallback?: boolean;
+  useUpstreams?: boolean;
+  upstreamTunnelId?: number;
 }
 
 function isBinaryContentType(contentType?: string): boolean {
@@ -92,7 +99,10 @@ function isBinaryContentType(contentType?: string): boolean {
 export class GatewayService {
   private readonly logger = new Logger(GatewayService.name);
 
-  constructor(private readonly nodeSelector: NodeSelectorService) {}
+  constructor(
+    private readonly nodeSelector: NodeSelectorService,
+    @Optional() private readonly upstreams?: UpstreamsService,
+  ) {}
 
   private isBlockedHost(hostname: string): boolean {
     return BLOCKED_HOSTS.some((re) => re.test(hostname));
@@ -132,6 +142,57 @@ export class GatewayService {
     const maxAttempts = Math.max(1, Math.min(params.maxAttempts ?? 3, 5));
     const failover = params.failover !== false;
     const requested = failover ? Math.min(maxAttempts * 2, 10) : 1;
+    const attempts: GatewayAttempt[] = [];
+
+    // Explicit upstream tunnel selection (e.g. a specific WireGuard/AmneziaWG tunnel).
+    if (params.upstreamTunnelId && this.upstreams) {
+      const explicitCandidates = await this.upstreams.selectCandidatesForUser(
+        params.userId,
+        {
+          tunnelId: BigInt(params.upstreamTunnelId),
+          limit: 1,
+        },
+      );
+      if (!explicitCandidates.length) {
+        throw new ServiceUnavailableException(
+          'The selected upstream tunnel is unavailable or disabled',
+        );
+      }
+      const candidate = explicitCandidates[0];
+      const started = Date.now();
+      try {
+        const result = await this.fetchViaUpstream(candidate, params);
+        this.upstreams
+          .recordUsage(candidate.tunnelId, result.bytesIn, result.bytesOut)
+          .catch(() => {});
+        attempts.push({
+          tunnelId: candidate.tunnelId,
+          country: candidate.countryCode,
+          ok: true,
+          ms: Date.now() - started,
+        });
+        return {
+          ...result,
+          viaTunnelId: candidate.tunnelId,
+          viaCountry: candidate.countryCode,
+          attempts,
+        };
+      } catch (err) {
+        this.upstreams.markFailed(candidate.tunnelId);
+        attempts.push({
+          tunnelId: candidate.tunnelId,
+          country: candidate.countryCode,
+          ok: false,
+          ms: Date.now() - started,
+          error: (err as Error).message,
+        });
+        throw new ServiceUnavailableException({
+          error: 'upstream_tunnel_failed',
+          message: (err as Error).message,
+          attempts,
+        });
+      }
+    }
 
     let nodes = await this.nodeSelector.selectCandidatesForUser(
       params.userId,
@@ -149,23 +210,6 @@ export class GatewayService {
     // the panel's own IP is only used as a last resort.
     nodes.sort((a, b) => Number(a.isLocal) - Number(b.isLocal));
     nodes = nodes.slice(0, failover ? maxAttempts : 1);
-
-    if (!nodes.length) {
-      if (effectiveMode === 'country') {
-        throw new ServiceUnavailableException(
-          `No healthy relay is currently available in ${preferredCountry ?? 'the selected country'}`,
-        );
-      }
-      if (params.allowLocalFallback) {
-        const result = await this.fetchLocal(params);
-        return { ...result, attempts: [] };
-      }
-      throw new ServiceUnavailableException(
-        'No healthy relay nodes are currently available',
-      );
-    }
-
-    const attempts: GatewayAttempt[] = [];
 
     for (const node of nodes) {
       const started = Date.now();
@@ -201,6 +245,55 @@ export class GatewayService {
       }
     }
 
+    // Fail over to configured WireGuard / AmneziaWG / SOCKS5 upstream tunnels
+    // when no healthy relay node is available or all relay nodes failed.
+    if (this.upstreams && params.useUpstreams !== false) {
+      const upstreamCandidates = await this.upstreams.selectCandidatesForUser(
+        params.userId,
+        {
+          countries:
+            effectiveMode === 'country' && preferredCountry
+              ? [preferredCountry]
+              : null,
+          limit: failover ? maxAttempts : 1,
+        },
+      );
+      for (const candidate of upstreamCandidates) {
+        const started = Date.now();
+        try {
+          const result = await this.fetchViaUpstream(candidate, params);
+          this.upstreams
+            .recordUsage(candidate.tunnelId, result.bytesIn, result.bytesOut)
+            .catch(() => {});
+          attempts.push({
+            tunnelId: candidate.tunnelId,
+            country: candidate.countryCode,
+            ok: true,
+            ms: Date.now() - started,
+          });
+          return {
+            ...result,
+            viaTunnelId: candidate.tunnelId,
+            viaCountry: candidate.countryCode,
+            attempts,
+          };
+        } catch (err) {
+          this.upstreams.markFailed(candidate.tunnelId);
+          attempts.push({
+            tunnelId: candidate.tunnelId,
+            country: candidate.countryCode,
+            ok: false,
+            ms: Date.now() - started,
+            error: (err as Error).message,
+          });
+          this.logger.warn(
+            `gateway upstream tunnel ${candidate.tunnelId} (${candidate.label}) failed: ${(err as Error).message}`,
+          );
+          if (!failover) break;
+        }
+      }
+    }
+
     // Explicit country choices must never silently fall back to the panel's IP.
     if (effectiveMode !== 'country' && params.allowLocalFallback) {
       const result = await this.fetchLocal(params);
@@ -209,14 +302,131 @@ export class GatewayService {
 
     if (effectiveMode === 'country') {
       throw new ServiceUnavailableException(
-        `The selected ${preferredCountry} relay is temporarily unavailable`,
+        `The selected ${preferredCountry ?? 'country'} relay is temporarily unavailable`,
       );
     }
 
     throw new ServiceUnavailableException({
       error: 'all_nodes_failed',
-      message: 'No relay node could complete the request',
+      message: 'No relay node or upstream tunnel could complete the request',
       attempts,
+    });
+  }
+
+  private async fetchViaUpstream(
+    candidate: SelectedUpstreamCandidate,
+    params: FetchParams,
+  ): Promise<FetchResult> {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(params.url);
+    } catch {
+      throw new BadRequestException('Invalid URL');
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      throw new BadRequestException('Only http:// and https:// URLs are allowed');
+    }
+    if (this.isBlockedHost(parsedUrl.hostname)) {
+      throw new BadRequestException('Requests to private or loopback addresses are blocked');
+    }
+
+    const clientTimeout = Math.min(
+      Math.max(params.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 1_000),
+      MAX_REQUEST_TIMEOUT_MS,
+    );
+    const hopTimeoutMs = clientTimeout + 5_000;
+    const method = (params.method ?? 'GET').toUpperCase();
+    const bodyBuf =
+      params.body && !['GET', 'HEAD'].includes(method)
+        ? Buffer.from(params.body, params.isBase64 ? 'base64' : 'utf8')
+        : undefined;
+    const bytesOut = bodyBuf?.length ?? 0;
+
+    const useHttps =
+      process.env.TUNNEL_PROXY_TLS === 'true' && !candidate.isLocal;
+    const lib = useHttps ? https : http;
+
+    const engineHeaders: Record<string, string> = {
+      'x-node-secret': candidate.proxySecret,
+      'x-proxynet-tunnel-id': String(candidate.tunnelId),
+      'x-proxynet-target-url': params.url,
+      'x-proxynet-target-method': method,
+      'x-proxynet-target-headers': JSON.stringify(params.headers ?? {}),
+      'x-proxynet-insecure': params.insecure ? '1' : '0',
+    };
+    if (bodyBuf && bodyBuf.length > 0) {
+      engineHeaders['content-length'] = String(bodyBuf.length);
+    }
+
+    return new Promise<FetchResult>((resolve, reject) => {
+      const req = lib.request(
+        {
+          hostname: candidate.proxyHost,
+          port: candidate.proxyPort,
+          path: '/stream',
+          method: 'POST',
+          headers: engineHeaders,
+          timeout: hopTimeoutMs,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+
+          res.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes <= MAX_RESPONSE_BYTES) {
+              chunks.push(chunk);
+            }
+          });
+
+          res.on('end', () => {
+            const rawBuf = Buffer.concat(chunks);
+            if (res.headers['x-proxynet-engine-error'] === '1') {
+              const detail =
+                rawBuf.toString('utf8').slice(0, 250) ||
+                `upstream engine HTTP ${res.statusCode}`;
+              reject(new Error(detail));
+              return;
+            }
+
+            const respHeaders: Record<string, string> = {};
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (v === undefined || k.toLowerCase().startsWith('x-proxynet-engine-')) {
+                continue;
+              }
+              respHeaders[k] = Array.isArray(v) ? v.join(', ') : v;
+            }
+
+            const encoding = params.responseEncoding ?? 'auto';
+            const asBase64 =
+              encoding === 'base64' ||
+              (encoding === 'auto' && isBinaryContentType(respHeaders['content-type']));
+
+            resolve({
+              status: res.statusCode ?? 502,
+              headers: respHeaders,
+              body: asBase64 ? rawBuf.toString('base64') : rawBuf.toString('utf8'),
+              isBase64: asBase64,
+              bytesIn: totalBytes,
+              bytesOut,
+              redirectsFollowed: 0,
+            });
+          });
+
+          res.on('error', reject);
+        },
+      );
+
+      req.on('error', reject);
+      req.on('timeout', () =>
+        req.destroy(
+          new Error(`upstream tunnel timed out after ${hopTimeoutMs}ms`),
+        ),
+      );
+      if (bodyBuf && bodyBuf.length > 0) {
+        req.write(bodyBuf);
+      }
+      req.end();
     });
   }
 

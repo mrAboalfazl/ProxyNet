@@ -19,25 +19,44 @@ import (
 
 // Instance holds an active userspace outbound tunnel and its pooled HTTP/2 client.
 type Instance struct {
-	ID       string
-	Protocol string
-	Client   *http.Client
-	closeFn  func() error
+	ID             string
+	Protocol       string
+	Client         *http.Client
+	InsecureClient *http.Client
+	closeFn        func() error
 }
 
 func (i *Instance) Close() error {
 	if i == nil {
 		return nil
 	}
-	if i.Client != nil {
-		if tr, ok := i.Client.Transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
+	for _, client := range []*http.Client{i.Client, i.InsecureClient} {
+		if client != nil {
+			if tr, ok := client.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
 		}
 	}
 	if i.closeFn != nil {
 		return i.closeFn()
 	}
 	return nil
+}
+
+func newInsecureClient(base *http.Transport) *http.Client {
+	cloned := base.Clone()
+	if cloned.TLSClientConfig == nil {
+		cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		cloned.TLSClientConfig = cloned.TLSClientConfig.Clone()
+	}
+	cloned.TLSClientConfig.InsecureSkipVerify = true
+	return &http.Client{
+		Transport: cloned,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func NewInstance(id, protocol string, payload UpstreamConfigPayload) (*Instance, error) {
@@ -123,6 +142,7 @@ func newWireguardInstance(id, protocol string, wg *WireguardConfig) (*Instance, 
 				return http.ErrUseLastResponse
 			},
 		},
+		InsecureClient: newInsecureClient(transport),
 		closeFn: func() error {
 			dev.Close()
 			return nil
@@ -212,5 +232,6 @@ func newProxyInstance(id, protocol string, cfg *ProxyConfig) (*Instance, error) 
 				return http.ErrUseLastResponse
 			},
 		},
+		InsecureClient: newInsecureClient(transport),
 	}, nil
 }

@@ -162,6 +162,23 @@ export class FetchRequestDto {
   @IsOptional()
   @IsBoolean()
   allowLocalFallback?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'استفاده از استخر تانل‌های WireGuard / AmneziaWG / SOCKS5 ثبت‌شده به‌عنوان خروجی پشتیبان در صورت خطای نودها.',
+    example: true,
+    default: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  useUpstreams?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'شناسهٔ مشخص یک تانل Upstream (مثلاً WireGuard) جهت ارسال مستقیم از آن تانل.',
+  })
+  @IsOptional()
+  @IsNumber()
+  upstreamTunnelId?: number;
 }
 
 @ApiTags('gateway')
@@ -243,6 +260,8 @@ export class GatewayController {
       maxAttempts: body.maxAttempts,
       country: body.country,
       allowLocalFallback: body.allowLocalFallback,
+      useUpstreams: body.useUpstreams,
+      upstreamTunnelId: body.upstreamTunnelId,
       userId,
     });
 
