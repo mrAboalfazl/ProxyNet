@@ -880,29 +880,25 @@ export class UpstreamsService {
       const sDiff = statusWeight(a.row.status) - statusWeight(b.row.status);
       if (sDiff !== 0) return sDiff;
 
-      const pDiff = a.row.priority - b.row.priority;
-      if (pDiff !== 0) return pDiff;
+      const scoreDiff = a.score - b.score;
+      if (scoreDiff !== 0) return scoreDiff;
 
-      return a.score - b.score;
+      return a.row.priority - b.row.priority;
     });
 
     // Apply gentle round-robin ONLY within the fast tier (tunnels close to the fastest
-    // score in the same status & priority) so slow tunnels act as failover instead of
+    // score in the same status) so slow tunnels act as failover instead of
     // slowing down primary auto-routed requests.
     let ordered = scored;
     if (!options.tunnelId && scored.length > 1 && countryOrder.size === 0) {
       const topStatus = scored[0].row.status;
-      const topPriority = scored[0].row.priority;
       const bestScore = scored[0].score;
       const fastTierCeiling = Math.max(
         bestScore + FAST_TIER_DELTA_MS,
         Math.round(bestScore * FAST_TIER_RATIO),
       );
       const topTierCount = scored.findIndex(
-        (u) =>
-          u.row.status !== topStatus ||
-          u.row.priority !== topPriority ||
-          u.score > fastTierCeiling,
+        (u) => u.row.status !== topStatus || u.score > fastTierCeiling,
       );
       const splitAt = topTierCount === -1 ? scored.length : topTierCount;
       if (splitAt > 1) {
