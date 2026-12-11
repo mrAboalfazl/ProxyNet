@@ -381,6 +381,7 @@ export class ForwarderProxyController {
             );
             bytesIn = stats.bytesIn;
             bytesOut = stats.bytesOut;
+            this.upstreams.recordSuccess?.(candidate.tunnelId, stats.ttfbMs);
             usedTunnel = candidate;
             streamedOk = true;
             break;
@@ -604,15 +605,17 @@ export class ForwarderProxyController {
     headers: Record<string, string>,
     body: Buffer | undefined,
     clientRes: Response,
-  ): Promise<{ bytesIn: number; bytesOut: number }> {
+  ): Promise<{ bytesIn: number; bytesOut: number; ttfbMs: number }> {
     const useHttps =
       process.env.TUNNEL_PROXY_TLS === 'true' && !candidate.isLocal;
     const lib = useHttps ? https : http;
     const bytesOut = body?.length ?? 0;
+    const startedAt = Date.now();
 
     return new Promise((resolve, reject) => {
       let settled = false;
       let bytesIn = 0;
+      let ttfbMs = 0;
 
       const engineHeaders: Record<string, string> = {
         'x-node-secret': candidate.proxySecret,
@@ -658,6 +661,7 @@ export class ForwarderProxyController {
             return;
           }
 
+          ttfbMs = Date.now() - startedAt;
           clientRes.status(engineRes.statusCode ?? 502);
           for (const [k, v] of Object.entries(engineRes.headers)) {
             if (v === undefined) continue;
@@ -698,7 +702,7 @@ export class ForwarderProxyController {
             }
             if (!settled) {
               settled = true;
-              resolve({ bytesIn, bytesOut });
+              resolve({ bytesIn, bytesOut, ttfbMs });
             }
           });
           engineRes.on('error', (err) => {

@@ -65,17 +65,105 @@ export interface UpstreamHealthReport {
   lastError?: string | null;
 }
 
+interface TunnelRuntimeStats {
+  ewmaTtfbMs: number | null;
+  recentSuccesses: number;
+  recentFailures: number;
+  lastUpdatedAt: number;
+}
+
+const RUNTIME_STATS_TTL_MS = 10 * 60_000;
+const EWMA_ALPHA = 0.3;
+const UNKNOWN_LATENCY_MS = 1_500;
+const FAST_TIER_DELTA_MS = 80;
+const FAST_TIER_RATIO = 1.3;
+const ERROR_PENALTY_MS = 800;
+
 @Injectable()
 export class UpstreamsService {
   private readonly logger = new Logger(UpstreamsService.name);
   private readonly failedUntil = new Map<number, number>();
+  private readonly runtimeStats = new Map<number, TunnelRuntimeStats>();
   private readonly failureCooldownMs = 45_000;
   private rrCursor = 0;
 
   constructor(private readonly prisma: PrismaService) {}
 
   markFailed(tunnelId: number): void {
-    this.failedUntil.set(tunnelId, Date.now() + this.failureCooldownMs);
+    const now = Date.now();
+    this.failedUntil.set(tunnelId, now + this.failureCooldownMs);
+    const prev = this.getFreshRuntimeStats(tunnelId, now);
+    this.runtimeStats.set(tunnelId, {
+      ewmaTtfbMs: prev?.ewmaTtfbMs ?? null,
+      recentSuccesses: (prev?.recentSuccesses ?? 0) * 0.85,
+      recentFailures: (prev?.recentFailures ?? 0) * 0.85 + 1,
+      lastUpdatedAt: now,
+    });
+  }
+
+  recordSuccess(tunnelId: number, ttfbMs: number): void {
+    const now = Date.now();
+    const clampedMs = Math.max(20, Math.min(15_000, Math.round(ttfbMs)));
+    const prev = this.getFreshRuntimeStats(tunnelId, now);
+    const ewmaTtfbMs =
+      prev?.ewmaTtfbMs != null
+        ? prev.ewmaTtfbMs * (1 - EWMA_ALPHA) + clampedMs * EWMA_ALPHA
+        : clampedMs;
+    this.runtimeStats.set(tunnelId, {
+      ewmaTtfbMs,
+      recentSuccesses: (prev?.recentSuccesses ?? 0) * 0.9 + 1,
+      recentFailures: (prev?.recentFailures ?? 0) * 0.9,
+      lastUpdatedAt: now,
+    });
+  }
+
+  private getFreshRuntimeStats(
+    tunnelId: number,
+    now = Date.now(),
+  ): TunnelRuntimeStats | null {
+    const stats = this.runtimeStats.get(tunnelId);
+    if (!stats || now - stats.lastUpdatedAt > RUNTIME_STATS_TTL_MS) {
+      return null;
+    }
+    return stats;
+  }
+
+  /**
+   * Computes a lower-is-better quality/speed score (in effective ms) combining
+   * live request TTFB EWMA, periodic probe latency, and recent error rate.
+   */
+  computeQualityScore(
+    tunnelId: number,
+    probeLatencyMs: number | null | undefined,
+    now = Date.now(),
+  ): number {
+    const stats = this.getFreshRuntimeStats(tunnelId, now);
+    const dbMs =
+      typeof probeLatencyMs === 'number' && probeLatencyMs > 0
+        ? probeLatencyMs
+        : null;
+
+    let baseMs: number;
+    if (stats?.ewmaTtfbMs != null && dbMs != null) {
+      baseMs = stats.ewmaTtfbMs * 0.65 + dbMs * 0.35;
+    } else if (stats?.ewmaTtfbMs != null) {
+      baseMs = stats.ewmaTtfbMs;
+    } else if (dbMs != null) {
+      baseMs = dbMs;
+    } else {
+      baseMs = UNKNOWN_LATENCY_MS;
+    }
+
+    let penaltyMs = 0;
+    if (stats) {
+      const total = stats.recentSuccesses + stats.recentFailures;
+      if (total > 0) {
+        const errorRate = stats.recentFailures / total;
+        penaltyMs = errorRate * ERROR_PENALTY_MS;
+      }
+    }
+
+    return Math.round(baseMs + penaltyMs);
   }
 
   private isCoolingDown(tunnelId: number): boolean {
@@ -761,12 +849,22 @@ export class UpstreamsService {
 
     if (!usable.length) return [];
 
-    // Prefer non-cooling-down healthy tunnels first
+    const now = Date.now();
+    const scored = usable.map((item) => ({
+      ...item,
+      score: this.computeQualityScore(
+        Number(item.row.id),
+        item.row.latencyMs,
+        now,
+      ),
+    }));
+
+    // Prefer non-cooling-down healthy tunnels first, then sort by quality/speed score.
     const statusWeight = (s: UpstreamStatus) =>
       s === 'healthy' ? 0 : s === 'pending' ? 1 : 2;
     const countryOrder = new Map(requestedCountries.map((c, idx) => [c, idx]));
 
-    usable.sort((a, b) => {
+    scored.sort((a, b) => {
       const coolDiff =
         Number(this.isCoolingDown(Number(a.row.id))) -
         Number(this.isCoolingDown(Number(b.row.id)));
@@ -782,26 +880,39 @@ export class UpstreamsService {
       const sDiff = statusWeight(a.row.status) - statusWeight(b.row.status);
       if (sDiff !== 0) return sDiff;
 
-      return a.row.priority - b.row.priority;
+      const pDiff = a.row.priority - b.row.priority;
+      if (pDiff !== 0) return pDiff;
+
+      return a.score - b.score;
     });
 
-    // Apply gentle round-robin within the top tier when not pinned to a single tunnel
-    let ordered = usable;
-    if (!options.tunnelId && usable.length > 1 && countryOrder.size === 0) {
-      const topStatus = usable[0].row.status;
-      const topPriority = usable[0].row.priority;
-      const topTierCount = usable.findIndex(
-        (u) => u.row.status !== topStatus || u.row.priority !== topPriority,
+    // Apply gentle round-robin ONLY within the fast tier (tunnels close to the fastest
+    // score in the same status & priority) so slow tunnels act as failover instead of
+    // slowing down primary auto-routed requests.
+    let ordered = scored;
+    if (!options.tunnelId && scored.length > 1 && countryOrder.size === 0) {
+      const topStatus = scored[0].row.status;
+      const topPriority = scored[0].row.priority;
+      const bestScore = scored[0].score;
+      const fastTierCeiling = Math.max(
+        bestScore + FAST_TIER_DELTA_MS,
+        Math.round(bestScore * FAST_TIER_RATIO),
       );
-      const splitAt = topTierCount === -1 ? usable.length : topTierCount;
+      const topTierCount = scored.findIndex(
+        (u) =>
+          u.row.status !== topStatus ||
+          u.row.priority !== topPriority ||
+          u.score > fastTierCeiling,
+      );
+      const splitAt = topTierCount === -1 ? scored.length : topTierCount;
       if (splitAt > 1) {
         const shift = this.rrCursor % splitAt;
         this.rrCursor = (this.rrCursor + 1) % Number.MAX_SAFE_INTEGER;
-        const topTier = usable.slice(0, splitAt);
+        const topTier = scored.slice(0, splitAt);
         ordered = topTier
           .slice(shift)
           .concat(topTier.slice(0, shift))
-          .concat(usable.slice(splitAt));
+          .concat(scored.slice(splitAt));
       }
     }
 
